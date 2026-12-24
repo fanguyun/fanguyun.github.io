@@ -1,0 +1,118 @@
+name: Gitalk 评论初始化
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - api-info/index.html
+      - .github/workflows/gitalk.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: gitalk-issues
+  cancel-in-progress: false
+
+jobs:
+  initialize:
+    if: github.repository == 'fanguyun/fanguyun.github.io' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: 为新发布的文章补建 Gitalk 讨论
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { createHash } from 'node:crypto'
+
+          const repository = 'https://api.github.com/repos/' + process.env.GITHUB_REPOSITORY
+          const beforeFirstManagedPost = '7c0d2b448541e480bb5697f48b46aa4653a237cf'
+
+          async function request(path, body) {
+            const response = await fetch(repository + path, {
+              method: body ? 'POST' : 'GET',
+              headers: {
+                Authorization: 'Bearer ' + process.env.GITHUB_TOKEN,
+                Accept: path.startsWith('/contents/') ? 'application/vnd.github.raw+json' : 'application/vnd.github+json',
+                'Content-Type': 'application/json'
+              },
+              body: JSON.stringify(body)
+            })
+            if (response.status === 404 && path.startsWith('/labels/')) return null
+            if (!response.ok) {
+              throw new Error(path + ' 请求失败，HTTP ' + response.status)
+            }
+            return response.json()
+          }
+
+          async function articles(ref) {
+            const index = await request('/contents/api-info/index.html?ref=' + ref)
+            if (!Array.isArray(index.posts) || !index.posts.length) {
+              throw new Error('文章索引异常，停止初始化')
+            }
+            const posts = new Map()
+            for (const post of index.posts) {
+              const url = new URL(post.link)
+              if (url.origin === 'https://fanguyun.github.io' && url.pathname.startsWith('/post/')) {
+                posts.set(url.pathname, post)
+              }
+            }
+            return posts
+          }
+
+          const [legacy, published] = await Promise.all([
+            articles(beforeFirstManagedPost),
+            articles('master')
+          ])
+          if (legacy.size !== 25) throw new Error('历史文章基准异常，停止初始化')
+
+          async function ensureLabel(name) {
+            if (!await request('/labels/' + name)) {
+              await request('/labels', { name, color: '26754b' })
+            }
+          }
+
+          const issues = new Map()
+          const issuesByLink = new Map()
+          for (let page = 1; ; page++) {
+            const batch = await request('/issues?state=all&per_page=100&page=' + page)
+            for (const issue of batch) {
+              if (issue.pull_request) continue
+              const names = issue.labels.map(label => label.name)
+              if (names.includes('Gitalk')) {
+                for (const name of names) issues.set(name, issue.number)
+              }
+              const link = issue.body?.trim().split(/\s+/, 1)[0]
+              if (link) issuesByLink.set(link, issue.number)
+            }
+            if (batch.length < 100) break
+          }
+
+          for (const [pathname, post] of published) {
+            if (legacy.has(pathname)) continue
+            const id = createHash('md5').update(pathname).digest('hex')
+            if (issues.has(id)) {
+              console.log('已关联 #' + issues.get(id), pathname)
+              continue
+            }
+            if (issuesByLink.has(post.link)) {
+              throw new Error('请核对已有 Issue #' + issuesByLink.get(post.link) + ' 的关联标签')
+            }
+            const labels = ['Gitalk', id]
+            for (const name of labels) await ensureLabel(name)
+            const issue = await request('/issues', {
+              title: post.title.trim() + ' | Jonfan Blog',
+              body: post.link,
+              labels
+            })
+            const assigned = new Set(issue.labels.map(label => label.name))
+            if (!labels.every(label => assigned.has(label))) {
+              throw new Error('请检查 Issue #' + issue.number + ' 的 Gitalk 标签')
+            }
+            console.log('已创建', issue.html_url, pathname)
+          }
+          NODE
